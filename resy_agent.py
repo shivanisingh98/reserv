@@ -30,20 +30,28 @@ log = logging.getLogger(__name__)
 RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5"
 BASE_URL = "https://api.resy.com"
 
-
-def resy_headers(auth_token: str | None = None) -> dict:
-    h = {
-        "Authorization": f'ResyAPI api_key="{RESY_API_KEY}"',
-        "Content-Type": "application/x-www-form-urlencoded",
+# Shared session so cookies persist across every request (required by Resy's
+# bot detection — a cold POST to /3/auth/password returns 419 without them).
+SESSION = requests.Session()
+SESSION.headers.update(
+    {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/124.0.0.0 Safari/537.36"
         ),
-        "Origin": "https://resy.com",
-        "Referer": "https://resy.com/",
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://resy.com",
+        "Referer": "https://resy.com/",
+    }
+)
+
+
+def _api_headers(auth_token: str | None = None) -> dict:
+    h = {
+        "Authorization": f'ResyAPI api_key="{RESY_API_KEY}"',
+        "Content-Type": "application/x-www-form-urlencoded",
     }
     if auth_token:
         h["X-Resy-Auth-Token"] = auth_token
@@ -51,18 +59,27 @@ def resy_headers(auth_token: str | None = None) -> dict:
     return h
 
 
+def warm_up_session() -> None:
+    """Hit resy.com so the session acquires cookies before we try to log in."""
+    log.info("Warming up session cookies …")
+    try:
+        SESSION.get("https://resy.com", timeout=15)
+    except requests.RequestException as exc:
+        log.warning("Session warm-up request failed (non-fatal): %s", exc)
+
+
 def login(email: str, password: str) -> tuple[str, str | None]:
     """Authenticate and return (auth_token, payment_method_id)."""
     log.info("Logging in as %s …", email)
-    resp = requests.post(
+    resp = SESSION.post(
         f"{BASE_URL}/3/auth/password",
         data={"email": email, "password": password},
-        headers=resy_headers(),
+        headers=_api_headers(),
         timeout=15,
     )
-    if resp.status_code == 422:
-        log.error("Login failed — check RESY_EMAIL and RESY_PASSWORD.")
-        log.error("Response: %s", resp.text)
+    if resp.status_code in (419, 422):
+        log.error("Login failed (HTTP %s) — check RESY_EMAIL and RESY_PASSWORD.", resp.status_code)
+        log.error("Response: %s", resp.text[:400])
         sys.exit(1)
     resp.raise_for_status()
     data = resp.json()
@@ -79,10 +96,10 @@ def login(email: str, password: str) -> tuple[str, str | None]:
 
 def get_venue_id(url_slug: str, location: str, auth_token: str) -> int:
     log.info("Fetching venue ID for '%s' …", url_slug)
-    resp = requests.get(
+    resp = SESSION.get(
         f"{BASE_URL}/3/venue",
         params={"url_slug": url_slug, "location": location},
-        headers=resy_headers(auth_token),
+        headers=_api_headers(auth_token),
         timeout=15,
     )
     resp.raise_for_status()
@@ -94,7 +111,7 @@ def get_venue_id(url_slug: str, location: str, auth_token: str) -> int:
 
 def find_slots(venue_id: int, day: str, party_size: int, auth_token: str) -> list:
     """Return available slot objects from /4/find."""
-    resp = requests.get(
+    resp = SESSION.get(
         f"{BASE_URL}/4/find",
         params={
             "lat": 0,
@@ -103,7 +120,7 @@ def find_slots(venue_id: int, day: str, party_size: int, auth_token: str) -> lis
             "party_size": party_size,
             "venue_id": venue_id,
         },
-        headers=resy_headers(auth_token),
+        headers=_api_headers(auth_token),
         timeout=15,
     )
     if resp.status_code == 404:
@@ -120,14 +137,14 @@ def find_slots(venue_id: int, day: str, party_size: int, auth_token: str) -> lis
 
 def get_book_token(config_id: str, day: str, party_size: int, auth_token: str) -> str:
     """Fetch the short-lived book_token for a slot config."""
-    resp = requests.get(
+    resp = SESSION.get(
         f"{BASE_URL}/3/details",
         params={
             "config_id": config_id,
             "day": day,
             "party_size": party_size,
         },
-        headers=resy_headers(auth_token),
+        headers=_api_headers(auth_token),
         timeout=15,
     )
     resp.raise_for_status()
@@ -136,14 +153,14 @@ def get_book_token(config_id: str, day: str, party_size: int, auth_token: str) -
 
 
 def book(book_token: str, payment_method_id: str, auth_token: str) -> dict:
-    resp = requests.post(
+    resp = SESSION.post(
         f"{BASE_URL}/3/book",
         data={
             "book_token": book_token,
             "payment_method_id": payment_method_id,
             "source_id": "resy.com-venue-details",
         },
-        headers=resy_headers(auth_token),
+        headers=_api_headers(auth_token),
         timeout=15,
     )
     resp.raise_for_status()
@@ -173,6 +190,7 @@ def run():
         venue_slug, day, party_size, poll_interval,
     )
 
+    warm_up_session()
     auth_token, payment_method_id = login(email, password)
     venue_id = get_venue_id(venue_slug, location, auth_token)
 
@@ -185,7 +203,7 @@ def run():
 
         try:
             slots = find_slots(venue_id, day, party_size, auth_token)
-            backoff = poll_interval  # reset backoff on success
+            backoff = poll_interval  # reset on success
 
         except RateLimitError:
             backoff = min(backoff * 2, 300)
@@ -197,6 +215,7 @@ def run():
             status = exc.response.status_code if exc.response is not None else 0
             if status == 401:
                 log.warning("Auth token expired — re-authenticating …")
+                warm_up_session()
                 auth_token, payment_method_id = login(email, password)
             else:
                 log.warning("HTTP %s fetching slots — retrying in %ds", status, poll_interval)
