@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""
+Resy booking agent — polls for availability and books the next open slot.
+
+Required env vars:
+  RESY_EMAIL      your Resy account email
+  RESY_PASSWORD   your Resy account password
+
+Optional env vars (defaults target Bungalow NY, 3 guests, 2026-05-08):
+  RESY_VENUE_URL_SLUG   default: bungalow-ny
+  RESY_VENUE_LOCATION   default: new-york-ny
+  RESY_DATE             default: 2026-05-08
+  RESY_PARTY_SIZE       default: 3
+  RESY_POLL_INTERVAL    seconds between polls, default: 30
+"""
+
+import os
+import sys
+import time
+import logging
+import requests
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5"
+BASE_URL = "https://api.resy.com"
+
+
+def resy_headers(auth_token: str | None = None) -> dict:
+    h = {
+        "Authorization": f'ResyAPI api_key="{RESY_API_KEY}"',
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Origin": "https://resy.com",
+        "Referer": "https://resy.com/",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if auth_token:
+        h["X-Resy-Auth-Token"] = auth_token
+        h["X-Resy-Universal-Auth"] = auth_token
+    return h
+
+
+def login(email: str, password: str) -> tuple[str, str | None]:
+    """Authenticate and return (auth_token, payment_method_id)."""
+    log.info("Logging in as %s …", email)
+    resp = requests.post(
+        f"{BASE_URL}/3/auth/password",
+        data={"email": email, "password": password},
+        headers=resy_headers(),
+        timeout=15,
+    )
+    if resp.status_code == 422:
+        log.error("Login failed — check RESY_EMAIL and RESY_PASSWORD.")
+        log.error("Response: %s", resp.text)
+        sys.exit(1)
+    resp.raise_for_status()
+    data = resp.json()
+    token = data.get("token") or data.get("auth_token")
+    if not token:
+        raise RuntimeError(f"No token in auth response: {data}")
+    payment_method_id = (
+        data.get("payment_method_id")
+        or (data.get("payment_method") or {}).get("id")
+    )
+    log.info("Logged in successfully. payment_method_id=%s", payment_method_id)
+    return token, str(payment_method_id) if payment_method_id else None
+
+
+def get_venue_id(url_slug: str, location: str, auth_token: str) -> int:
+    log.info("Fetching venue ID for '%s' …", url_slug)
+    resp = requests.get(
+        f"{BASE_URL}/3/venue",
+        params={"url_slug": url_slug, "location": location},
+        headers=resy_headers(auth_token),
+        timeout=15,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    venue_id = data["id"]["resy"]
+    log.info("Resolved venue_id=%s  (%s)", venue_id, data.get("name", url_slug))
+    return venue_id
+
+
+def find_slots(venue_id: int, day: str, party_size: int, auth_token: str) -> list:
+    """Return available slot objects from /4/find."""
+    resp = requests.get(
+        f"{BASE_URL}/4/find",
+        params={
+            "lat": 0,
+            "long": 0,
+            "day": day,
+            "party_size": party_size,
+            "venue_id": venue_id,
+        },
+        headers=resy_headers(auth_token),
+        timeout=15,
+    )
+    if resp.status_code == 404:
+        return []
+    if resp.status_code == 429:
+        raise RateLimitError("Rate limited by Resy API")
+    resp.raise_for_status()
+    data = resp.json()
+    venues = data.get("results", {}).get("venues", [])
+    if not venues:
+        return []
+    return venues[0].get("slots", [])
+
+
+def get_book_token(config_id: str, day: str, party_size: int, auth_token: str) -> str:
+    """Fetch the short-lived book_token for a slot config."""
+    resp = requests.get(
+        f"{BASE_URL}/3/details",
+        params={
+            "config_id": config_id,
+            "day": day,
+            "party_size": party_size,
+        },
+        headers=resy_headers(auth_token),
+        timeout=15,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data["book_token"]["value"]
+
+
+def book(book_token: str, payment_method_id: str, auth_token: str) -> dict:
+    resp = requests.post(
+        f"{BASE_URL}/3/book",
+        data={
+            "book_token": book_token,
+            "payment_method_id": payment_method_id,
+            "source_id": "resy.com-venue-details",
+        },
+        headers=resy_headers(auth_token),
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+class RateLimitError(Exception):
+    pass
+
+
+def run():
+    email = os.environ.get("RESY_EMAIL", "shivanisingh.jbp@gmail.com")
+    password = os.environ.get("RESY_PASSWORD", "")
+    if not password:
+        log.error("RESY_PASSWORD environment variable is not set.")
+        log.error("Set it with:  export RESY_PASSWORD='your_password'")
+        sys.exit(1)
+
+    venue_slug = os.environ.get("RESY_VENUE_URL_SLUG", "bungalow-ny")
+    location = os.environ.get("RESY_VENUE_LOCATION", "new-york-ny")
+    day = os.environ.get("RESY_DATE", "2026-05-08")
+    party_size = int(os.environ.get("RESY_PARTY_SIZE", "3"))
+    poll_interval = int(os.environ.get("RESY_POLL_INTERVAL", "30"))
+
+    log.info(
+        "Target: %s | %s | %d guests | polling every %ds",
+        venue_slug, day, party_size, poll_interval,
+    )
+
+    auth_token, payment_method_id = login(email, password)
+    venue_id = get_venue_id(venue_slug, location, auth_token)
+
+    poll_count = 0
+    backoff = poll_interval
+
+    while True:
+        poll_count += 1
+        log.info("[Poll #%d] Checking availability …", poll_count)
+
+        try:
+            slots = find_slots(venue_id, day, party_size, auth_token)
+            backoff = poll_interval  # reset backoff on success
+
+        except RateLimitError:
+            backoff = min(backoff * 2, 300)
+            log.warning("Rate limited — backing off to %ds", backoff)
+            time.sleep(backoff)
+            continue
+
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status == 401:
+                log.warning("Auth token expired — re-authenticating …")
+                auth_token, payment_method_id = login(email, password)
+            else:
+                log.warning("HTTP %s fetching slots — retrying in %ds", status, poll_interval)
+            time.sleep(poll_interval)
+            continue
+
+        except requests.RequestException as exc:
+            log.warning("Network error: %s — retrying in %ds", exc, poll_interval)
+            time.sleep(poll_interval)
+            continue
+
+        if not slots:
+            log.info("No slots available yet.")
+            time.sleep(poll_interval)
+            continue
+
+        log.info("Found %d slot(s)! Attempting to book …", len(slots))
+
+        booked = False
+        for slot in slots:
+            config = slot.get("config", {})
+            config_id = config.get("token") or config.get("id")
+            slot_time = slot.get("date", {}).get("start", "unknown")
+            slot_type = config.get("type", "")
+            log.info("  Slot: %s  type=%s  config_id=%s", slot_time, slot_type, config_id)
+
+            try:
+                book_token = get_book_token(config_id, day, party_size, auth_token)
+            except requests.HTTPError as exc:
+                log.warning("  Could not get book_token: %s", exc)
+                continue
+
+            if not payment_method_id:
+                log.error(
+                    "No payment method found on your Resy account. "
+                    "Please add one at resy.com before running this agent."
+                )
+                sys.exit(1)
+
+            try:
+                result = book(book_token, payment_method_id, auth_token)
+                log.info("=" * 60)
+                log.info("BOOKING CONFIRMED!")
+                log.info("  Venue    : %s", venue_slug)
+                log.info("  Date     : %s", day)
+                log.info("  Time     : %s", slot_time)
+                log.info("  Guests   : %d", party_size)
+                resy_token = result.get("resy_token") or result.get("reservation_id") or result
+                log.info("  Ref/Token: %s", resy_token)
+                log.info("=" * 60)
+                booked = True
+                break
+            except requests.HTTPError as exc:
+                log.warning("  Booking failed for slot %s: %s", slot_time, exc)
+                if exc.response is not None:
+                    log.warning("  Response body: %s", exc.response.text[:400])
+                continue
+
+        if booked:
+            return
+
+        log.warning("All slots failed to book — will retry in %ds", poll_interval)
+        time.sleep(poll_interval)
+
+
+if __name__ == "__main__":
+    run()
