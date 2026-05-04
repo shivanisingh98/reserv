@@ -2,7 +2,16 @@
 """
 Resy booking agent — polls for availability and books the next open slot.
 
-Required env vars:
+Preferred auth (bypasses bot detection):
+  RESY_AUTH_TOKEN   token copied from browser DevTools (see below)
+
+  How to get your token:
+    1. Log in at resy.com in Chrome
+    2. DevTools → Network tab → filter by "api.resy.com"
+    3. Click any request → Request Headers → copy "x-resy-auth-token"
+    4. export RESY_AUTH_TOKEN='<paste here>'
+
+Fallback auth (may be blocked by Resy):
   RESY_EMAIL      your Resy account email
   RESY_PASSWORD   your Resy account password
 
@@ -171,13 +180,34 @@ class RateLimitError(Exception):
     pass
 
 
+def get_payment_method_id(auth_token: str) -> str | None:
+    """Fetch the user's default payment method ID from their profile."""
+    try:
+        resp = SESSION.get(
+            f"{BASE_URL}/2/user",
+            headers=_api_headers(auth_token),
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        pm = (
+            data.get("payment_method_id")
+            or (data.get("payment_method") or {}).get("id")
+            or next(
+                (p["id"] for p in data.get("payment_methods", []) if p.get("is_default")),
+                None,
+            )
+            or next(iter([p["id"] for p in data.get("payment_methods", [])]), None)
+        )
+        return str(pm) if pm else None
+    except Exception as exc:
+        log.warning("Could not fetch payment method from profile: %s", exc)
+        return None
+
+
 def run():
-    email = os.environ.get("RESY_EMAIL", "shivanisingh.jbp@gmail.com")
-    password = os.environ.get("RESY_PASSWORD", "")
-    if not password:
-        log.error("RESY_PASSWORD environment variable is not set.")
-        log.error("Set it with:  export RESY_PASSWORD='your_password'")
-        sys.exit(1)
+    auth_token = os.environ.get("RESY_AUTH_TOKEN", "")
+    payment_method_id: str | None = None
 
     venue_slug = os.environ.get("RESY_VENUE_URL_SLUG", "bungalow-ny")
     location = os.environ.get("RESY_VENUE_LOCATION", "new-york-ny")
@@ -190,8 +220,19 @@ def run():
         venue_slug, day, party_size, poll_interval,
     )
 
-    warm_up_session()
-    auth_token, payment_method_id = login(email, password)
+    if auth_token:
+        log.info("Using RESY_AUTH_TOKEN from environment.")
+        payment_method_id = get_payment_method_id(auth_token)
+    else:
+        email = os.environ.get("RESY_EMAIL", "shivanisingh.jbp@gmail.com")
+        password = os.environ.get("RESY_PASSWORD", "")
+        if not password:
+            log.error("Set RESY_AUTH_TOKEN (preferred) or RESY_PASSWORD.")
+            log.error("See the docstring at the top of resy_agent.py for instructions.")
+            sys.exit(1)
+        warm_up_session()
+        auth_token, payment_method_id = login(email, password)
+
     venue_id = get_venue_id(venue_slug, location, auth_token)
 
     poll_count = 0
@@ -214,9 +255,15 @@ def run():
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else 0
             if status == 401:
+                if os.environ.get("RESY_AUTH_TOKEN"):
+                    log.error("RESY_AUTH_TOKEN has expired. Extract a fresh one from your browser and re-run.")
+                    sys.exit(1)
                 log.warning("Auth token expired — re-authenticating …")
                 warm_up_session()
-                auth_token, payment_method_id = login(email, password)
+                auth_token, payment_method_id = login(
+                    os.environ.get("RESY_EMAIL", "shivanisingh.jbp@gmail.com"),
+                    os.environ.get("RESY_PASSWORD", ""),
+                )
             else:
                 log.warning("HTTP %s fetching slots — retrying in %ds", status, poll_interval)
             time.sleep(poll_interval)
